@@ -1,7 +1,7 @@
 # 专业级加密（Professional Encryption）
 
 > 双语说明：下面内容同时包含中文与英文（English）。
-> 当前版本 / Current version：**v0x05**（密文格式仍为 `v0x03`，旧密文可直接解密）
+> 当前版本 / Current version：**v0x06**（密文格式仍为 `v0x03`，旧密文可直接解密）
 
 在线使用 / Live demo：**https://mcsc2009.github.io/professional-encryption/**
 
@@ -48,6 +48,19 @@ This is a browser-based streaming encryption demo (HTML/JS) implementing:
 - Netlify 镜像：https://jiamizhe.netlify.app/
 
 ## 修复记录 / Fix log
+
+### v0x06
+
+修的是"手机上根本拿不到文件"：多数手机浏览器没有 `showSaveFilePicker`，有的甚至提供了"存在但必定立刻 reject"的桩实现。点加密只得到一句「已取消保存，未写入任何数据」——对话框没出现、文件没生成、密文根本没开始算，页面上也没有任何按钮可以继续。
+
+Fixed a mobile-only dead end: most mobile browsers lack `showSaveFilePicker`, and some expose a stub that rejects immediately. Tapping Encrypt produced only "save cancelled, nothing written" — no dialog, no file, no button to continue.
+
+- **手机端直接跳过 picker**：UA + 「粗指针且无 hover」双重判定，覆盖国产浏览器与内置 WebView（微信、支付宝、UC、夸克、华为、小米等），算完直接触发下载
+- **结果区新增「⬇️ 保存文件（xxx KB）」按钮**：自动下载被浏览器拦掉时，用户仍有一个明确的、可点的出口；按钮文案带文件名大小，不用猜下的是什么
+- **取消/失败不再是一条死路**：保存对话框没弹出或被取消时，给出「🔁 改为直接下载」，点一次即降级，本会话后续操作都直接下载，不会每次都让用户点两下
+- **自动下载失败不吞异常**：`a.download` 被拦只记日志，不影响结果与按钮；下载后自动滚动到结果区，手机小屏不用手动翻
+- **手机端提示改写**：不再说"建议使用 Chrome 86+"，改为说明手机端怎么把文件拿到手
+- 桌面端行为不变：能用 picker 就走零拷贝流式保存，不能就降级下载
 
 ### v0x05
 
