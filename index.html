@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>专业级加密 · v0x03 合并版（安全加固 + 文件类型显示 + 下载修复）</title>
+    <title>专业级加密 · v0x05 修复版（保存流 / 大文件缓冲 / 密钥文件竞态 / 文件名注入）</title>
     <style>
         * { box-sizing: border-box; }
         body {
@@ -55,6 +55,13 @@
         .card { background: #f8fafc; border-radius: 16px; padding: 16px 20px; margin: 16px 0; border: 1px solid #e2e8f0; }
         .output-box { background: #0f172a; color: #e2e8f0; border-radius: 12px; padding: 14px 18px; word-break: break-all; font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; max-height: 200px; overflow-y: auto; margin: 8px 0; }
         .flex-between { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; }
+        .flex-between > * { min-width: 0; }
+        /* 指纹/统计信息：长串允许断行，避免超出卡片 */
+        #sizeInfo { max-width: 100%; word-break: break-all; overflow-wrap: anywhere; text-align: right; font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; }
+        /* 指纹输入框：允许收缩，长值在框内滚动而不是撑破布局 */
+        #cipherFingerprint { min-width: 0; font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; }
+        /* 结果操作按钮行：允许换行，避免按钮被挤出界面 */
+        .action-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 12px; }
         .badge { background: #dbeafe; color: #1e40af; padding: 4px 14px; border-radius: 40px; font-size: 0.75rem; font-weight: 700; text-transform: uppercase; }
         .badge-green { background: #d1fae5; color: #065f46; }
         .progress-bar { width: 100%; height: 8px; background: #e2e8f0; border-radius: 8px; margin: 8px 0; overflow: hidden; }
@@ -94,8 +101,8 @@
 </head>
 <body>
     <div class="container">
-        <h1>🔐 专业级加密 · v0x03 合并版</h1>
-        <div class="sub">头部认证 · 块大小 DoS 防护 · 截断检测 · Base64 容错 · 密钥擦除修正 · 文件类型显示 · 下载修复</div>
+        <h1>🔐 专业级加密 · v0x05 修复版</h1>
+        <div class="sub">头部认证 · 块大小 DoS 防护 · 截断检测 · Base64 容错 · 密钥擦除修正 · 文件类型显示 · <strong>保存流 / 大文件缓冲 / 密钥文件竞态 / 文件名注入 / 指纹规范化 / 块数自检</strong></div>
 
         <div id="compatCheck" class="status-ok">✅ Web Crypto API 可用 · 支持流式</div>
 
@@ -361,6 +368,16 @@
             }
         }
 
+        // ★ 修复 12：解密出来的文件名来自密文头部，落地前先过滤路径分隔符与控制字符
+        function sanitizeFilename(name) {
+            if (!name) return '';
+            return String(name)
+                .replace(/[\\/:*?"<>|\u0000-\u001F]/g, '_')
+                .replace(/^\.+/, '')
+                .trim()
+                .slice(0, 180);
+        }
+
         function concatBytes(...arrs) {
             let total = 0;
             for (const a of arrs) total += a.length;
@@ -393,6 +410,8 @@
         const MIN_BLOCK_SIZE = 1024;
         const MAX_BLOCK_SIZE = 64 * 1024 * 1024;
         const DEFAULT_CHUNK_SIZE = 1024 * 1024;
+        // ★ 修复 11：文件名/MIME 长度上限各 65535，头部最大约 131KB，原来只读 8KB 会截断
+        const HEADER_READ_LIMIT = 256 * 1024;
 
         // ================================================================
         // 密钥派生
@@ -546,6 +565,7 @@
                 let processed = 0;
                 const total = totalBytes || 0;
                 let blockIndex = 0;
+                let declaredChunks = 0;   // ★ 修复 18：头部声明的块数，flush 时自检
                 let encCryptoKey = null;
                 let hmacCryptoKey = null;
                 let prebuiltHeader = null;
@@ -580,6 +600,7 @@
 
                             // 空输入 → 0 块；非空 → ceil(total/chunkSize)，至少 1
                             const totalChunks = total > 0 ? Math.ceil(total / chunkSize) : 0;
+                            declaredChunks = totalChunks;
                             prebuiltHeader = buildHeader(meta, chunkSize, totalChunks, iterations);
 
                             prevHash = await computeChainInit(hmacCryptoKey, keys.macKey, prebuiltHeader);
@@ -617,6 +638,15 @@
                         if (carryLen > 0) {
                             await emitBlock(carry.subarray(0, carryLen), controller);
                             carry = new Uint8Array(0); carryLen = 0;
+                        }
+                        // ★ 修复 18：原实现从不校验实际块数。若选完文件后文件被外部改写
+                        //   （或读取不完整），头部声明的块数与实际写入的块数就会不符，
+                        //   产出的 .enc 直到解密时才报"块数不匹配"，而那时文件已经落盘了。
+                        if (blockIndex !== declaredChunks) {
+                            throw new Error(
+                                `实际加密块数 ${blockIndex} 与头部声明 ${declaredChunks} 不符：` +
+                                `源文件可能在加密过程中被修改，或读取不完整。已中止，请重新选择文件。`
+                            );
                         }
                     }
                 });
@@ -703,19 +733,29 @@
                     },
                     async transform(chunk, controller) {
                         await initPromise;
-                        const needed = bufLen + chunk.length;
-                        if (needed > buf.length) {
-                            if (needed > hardBufCap) {
-                                throw new Error(`解密缓冲区需要 ${needed} 字节，超过硬上限 ${hardBufCap}，拒绝以防 OOM。`);
+                        // ★ 修复 10：不再"整块追加后一次性解析"。
+                        //   原实现在 needed > hardBufCap 时直接抛"超上限"，但 Blob.stream() 的
+                        //   chunk 大小并不固定（实测 64KB / 384KB / 640KB / 1.4MB 混合出现），
+                        //   一个 1.4MB 的 chunk 加上已缓冲的 1MB 残块就会误触发保护，
+                        //   导致 2MB 以上的文件解密必然失败。改为按缓冲剩余空间分批灌入。
+                        let offset = 0;
+                        while (offset < chunk.length) {
+                            if (bufLen === buf.length) {
+                                // 缓冲已满却仍解析不出完整块 → 只能扩容；到顶则为非法块结构
+                                if (buf.length >= hardBufCap) {
+                                    throw new Error(`解密缓冲区已达硬上限 ${hardBufCap} 字节仍无法解析出完整块，密文块结构可能被篡改或损坏。`);
+                                }
+                                const newCap = Math.min(hardBufCap, Math.max(buf.length * 2, 64 * 1024));
+                                const newBuf = new Uint8Array(newCap);
+                                newBuf.set(buf.subarray(0, bufLen));
+                                buf = newBuf;
                             }
-                            const newCap = Math.min(hardBufCap, Math.max(buf.length * 2, needed, 64 * 1024));
-                            const newBuf = new Uint8Array(newCap);
-                            newBuf.set(buf.subarray(0, bufLen));
-                            buf = newBuf;
+                            const take = Math.min(buf.length - bufLen, chunk.length - offset);
+                            buf.set(chunk.subarray(offset, offset + take), bufLen);
+                            bufLen += take;
+                            offset += take;
+                            await processBuffer(controller);
                         }
-                        buf.set(chunk, bufLen);
-                        bufLen = needed;
-                        await processBuffer(controller);
                     },
                     async flush(controller) {
                         await initPromise;
@@ -779,7 +819,14 @@
         // ================================================================
         // UI 逻辑
         // ================================================================
+        // ★ 修复 23：密钥文件原来是 FileReader 异步读的，而 keyFileBytes 是同步读的局部变量。
+        //   选完密钥文件后立刻点"加密"，实际用的还是「无密钥文件」的密钥 —— 界面却显示已加载，
+        //   产出的密文只能用「不含密钥文件」的方式解开，用户要到解密时才发现，且那时文件已落盘。
+        //   改为可等待的 job + token（换文件/清除时作废旧读取）。
         let keyFileBytes = null;
+        let keyFileJob = null;
+        let keyFileError = null;
+        let keyFileToken = 0;
         let currentFileEncrypt = null;
         let currentFileDecrypt = null;
         let currentResultBlob = null;
@@ -813,23 +860,43 @@
 
         keyFileBtn.addEventListener('click', () => keyFileInput.click());
         keyFileInput.addEventListener('change', () => {
-            if (keyFileInput.files.length) {
-                const file = keyFileInput.files[0];
-                const reader = new FileReader();
-                reader.onload = (e) => {
-                    keyFileBytes = new Uint8Array(e.target.result);
-                    keyFileStatus.textContent = `✅ 已加载 (${file.name})`;
-                    keyFileStatus.style.color = '#16a34a';
-                };
-                reader.readAsArrayBuffer(file);
-            }
+            if (!keyFileInput.files.length) return;
+            const file = keyFileInput.files[0];
+            const token = ++keyFileToken;
+            keyFileBytes = null;      // 旧密钥立即失效：宁可报"未加载"，也不能用旧密钥加密
+            keyFileError = null;
+            keyFileStatus.textContent = '⏳ 读取中…';
+            keyFileStatus.style.color = '#f59e0b';
+            keyFileJob = (async () => {
+                const buf = await file.arrayBuffer();
+                if (token !== keyFileToken) return;   // 期间被清除或换了文件
+                keyFileBytes = new Uint8Array(buf);
+                keyFileStatus.textContent = `✅ 已加载 (${file.name})`;
+                keyFileStatus.style.color = '#16a34a';
+            })().catch((err) => {
+                if (token !== keyFileToken) return;
+                keyFileBytes = null;
+                keyFileError = err;
+                keyFileStatus.textContent = `❌ 读取失败: ${err.message}`;
+                keyFileStatus.style.color = '#ef4444';
+            }).finally(() => { if (token === keyFileToken) keyFileJob = null; });
         });
         clearKeyFileBtn.addEventListener('click', () => {
+            keyFileToken++;            // 作废仍在进行的读取，避免清除后又被回填
             keyFileBytes = null;
+            keyFileJob = null;
+            keyFileError = null;
             keyFileStatus.textContent = '未加载';
             keyFileStatus.style.color = '#64748b';
             keyFileInput.value = '';
         });
+
+        // 所有加解密入口统一走这里，确保密钥文件已读完
+        async function resolveKeyFile() {
+            if (keyFileJob) { try { await keyFileJob; } catch (_) { } }
+            if (keyFileError) throw new Error('密钥文件读取失败，请重新选择或点 ✕ 清除后再试。');
+            return keyFileBytes;
+        }
 
         document.getElementById('benchmarkBtn').addEventListener('click', async () => {
             const resultSpan = document.getElementById('benchmarkResult');
@@ -842,8 +909,11 @@
                 const enc = new TextEncoder();
                 const keyMat = await crypto.subtle.importKey('raw', enc.encode(password), { name: 'PBKDF2' }, false, ['deriveBits']);
                 await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: testIter, hash: 'SHA-256' }, keyMat, 256);
-                const elapsed = (performance.now() - start) / 1000;
+                // ★ 修复 22：elapsed 可能为 0（计时精度不足）→ 除零得 Infinity/NaN，
+                //   原来的写法会把 NaN 写进 #iterations
+                const elapsed = Math.max((performance.now() - start) / 1000, 0.001);
                 let recommended = Math.round(testIter / elapsed);
+                if (!Number.isFinite(recommended)) recommended = MIN_ITERATIONS;
                 recommended = Math.min(MAX_ITERATIONS, Math.max(MIN_ITERATIONS, recommended));
                 recommended = Math.round(recommended / 10000) * 10000;
                 document.getElementById('iterations').value = recommended;
@@ -859,19 +929,26 @@
 
         function getParams() {
             const password = document.getElementById('encMk').value;
-            let iterations = parseInt(document.getElementById('iterations').value) || 100000;
-            if (iterations < MIN_ITERATIONS) iterations = MIN_ITERATIONS;
-            if (iterations > MAX_ITERATIONS) iterations = MAX_ITERATIONS;
+            const iterInput = document.getElementById('iterations');
+            let iterations = parseInt(iterInput.value, 10);
+            if (!Number.isFinite(iterations)) iterations = 100000;
+            // ★ 修复 15：原来只夹取、不回写，输入框显示 5000 而实际用了 10000，
+            //   用户以为自己设的迭代数生效了。现在把钳制后的值写回输入框。
+            const clamped = Math.min(MAX_ITERATIONS, Math.max(MIN_ITERATIONS, iterations));
+            if (clamped !== iterations) {
+                iterInput.value = clamped;
+                console.warn(`迭代次数 ${iterations} 超出允许范围，已自动调整为 ${clamped}`);
+            }
             const chunkSize = DEFAULT_CHUNK_SIZE;
             const enableCompress = !!document.getElementById('enableCompress').checked;
-            return { password, iterations, chunkSize, enableCompress };
+            return { password, iterations: clamped, chunkSize, enableCompress };
         }
 
         function showResult(text, fingerprint, blob, isBinary, matchStatus, isError) {
             let finalText = text || '（空结果）';
             const MAX_DISPLAY = 1000;
             let displayText = finalText;
-            if (finalText.length > MAX_DISPLAY && !isBinary) displayText = finalText.slice(0, MAX_DISPLAY) + '...（完整结果请下载）';
+            if (finalText.length > MAX_DISPLAY && !isBinary) displayText = finalText.slice(0, MAX_DISPLAY) + '…（显示已截断；完整内容请点「📋 复制文本」）';
             if (isError) { displayText = '❌ ' + displayText; }
             else if (matchStatus === 'match') displayText += '\n\n✅ 指纹匹配！数据完整且密码正确。';
             else if (matchStatus === 'mismatch') displayText += '\n\n❌ 指纹不匹配！数据可能已损坏或密码错误。';
@@ -936,30 +1013,46 @@
             document.getElementById('cipherFileStatus').className = 'file-status';
         });
 
+        // ★ 修复 13：原来用 info.innerHTML 拼接 file.name，文件名里的 <img onerror>
+        //   会被当成 HTML 执行（本地文件名同样可控，拖拽/微信下载都能构造）。
+        //   改为纯 DOM + textContent 构造，文件名永远只当文本。
+        function renderFileInfo(info, file) {
+            info.textContent = '✅ ';
+            const strong = document.createElement('strong');
+            strong.textContent = file.name;
+            const sizeSpan = document.createElement('span');
+            sizeSpan.textContent = ` (${(file.size / 1024).toFixed(1)} KB) `;
+            const detail = document.createElement('span');
+            detail.className = 'file-info-detail';
+            detail.textContent = `类型: ${file.type || '未知'}`;
+            info.append(strong, sizeSpan, detail);
+        }
+
         function setupFileDrop(dropId, inputId, infoId, progressId, mode) {
             const drop = document.getElementById(dropId);
             const input = document.getElementById(inputId);
             const info = document.getElementById(infoId);
             const progress = document.getElementById(progressId);
-            drop.addEventListener('click', () => input.click());
+            const accept = (file) => {
+                if (mode === 'encrypt') currentFileEncrypt = file;
+                else currentFileDecrypt = file;
+                renderFileInfo(info, file);
+                progress.style.width = '0%';
+            };
+            // ★ 修复 14：点击隐藏 input 时，合成 click 会冒泡回 drop，导致
+            //   input.click() 被二次调用（Chrome 里表现为选完文件后对话框又弹一次）。
+            drop.addEventListener('click', (e) => {
+                if (e.target === input) return; // 忽略由 input 自身冒泡上来的点击
+                input.click();
+            });
             drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('dragover'); });
             drop.addEventListener('dragleave', () => drop.classList.remove('dragover'));
             drop.addEventListener('drop', (e) => {
                 e.preventDefault(); drop.classList.remove('dragover');
-                if (e.dataTransfer.files.length) {
-                    const file = e.dataTransfer.files[0];
-                    if (mode === 'encrypt') { currentFileEncrypt = file; info.innerHTML = `✅ <strong>${file.name}</strong> (${(file.size / 1024).toFixed(1)} KB) <span class="file-info-detail">类型: ${file.type || '未知'}</span>`; }
-                    else { currentFileDecrypt = file; info.innerHTML = `✅ <strong>${file.name}</strong> (${(file.size / 1024).toFixed(1)} KB) <span class="file-info-detail">类型: ${file.type || '未知'}</span>`; }
-                    progress.style.width = '0%';
-                }
+                if (e.dataTransfer.files.length) accept(e.dataTransfer.files[0]);
             });
             input.addEventListener('change', () => {
-                if (input.files.length) {
-                    const file = input.files[0];
-                    if (mode === 'encrypt') { currentFileEncrypt = file; info.innerHTML = `✅ <strong>${file.name}</strong> (${(file.size / 1024).toFixed(1)} KB) <span class="file-info-detail">类型: ${file.type || '未知'}</span>`; }
-                    else { currentFileDecrypt = file; info.innerHTML = `✅ <strong>${file.name}</strong> (${(file.size / 1024).toFixed(1)} KB) <span class="file-info-detail">类型: ${file.type || '未知'}</span>`; }
-                    progress.style.width = '0%';
-                }
+                if (input.files.length) accept(input.files[0]);
             });
         }
         setupFileDrop('fileDropEncrypt', 'fileInputEncrypt', 'fileInfoEncrypt', 'progressFillEncrypt', 'encrypt');
@@ -1029,7 +1122,7 @@
         // ================================================================
         // 文本加密
         // ★ 修复 1：不再设 onclick；改用全局 currentDownloadFilename
-        // ★ 修复 4：writer.write / close 都 await，确保异常传播出来
+        // ★ 用 ReadableStream 直接喂数据，避免 writable.close() 在无 reader 时死锁
         // ================================================================
         document.getElementById('encryptTextBtn').addEventListener('click', async () => {
             const btn = document.getElementById('encryptTextBtn'); btn.disabled = true; btn.textContent = '⏳ 加密中…';
@@ -1040,7 +1133,7 @@
                 const plainText = document.getElementById('plainText').value;
                 if (!plainText) throw new Error('请输入明文');
                 const salt = crypto.getRandomValues(new Uint8Array(16));
-                const keys = await deriveKey(password, salt, keyFileBytes, iterations, '[加密] ');
+                const keys = await deriveKey(password, salt, await resolveKeyFile(), iterations, '[加密] ');
                 let plainBytes = new TextEncoder().encode(plainText);
                 let compressed = null; let compressedFlag = false;
                 if (enableCompress) {
@@ -1048,13 +1141,11 @@
                     if (compressed !== null) { compressedFlag = true; wipeBuffer(plainBytes); plainBytes = compressed; }
                 }
                 const meta = { isText: true, filename: null, mime: null, salt, compressed: compressedFlag };
-                const { readable, writable } = new TransformStream();
-                const writer = writable.getWriter();
-                // ★ 修复 4：await 写入，让加密流内部的抛错能传播到外层 catch
-                await writer.write(plainBytes);
-                await writer.close();
-
+                // ★ 修复：直接用 ReadableStream 喂数据，避免先 await writable.close() 再挂 reader 造成死锁
                 const encryptStream = new EncryptStream(keys, meta, chunkSize, iterations, null, plainBytes.length);
+                const readable = new ReadableStream({
+                    start(controller) { controller.enqueue(plainBytes); controller.close(); }
+                });
                 const encryptedReadable = readable.pipeThrough(encryptStream);
                 const reader = encryptedReadable.getReader();
                 const chunks = []; let totalLen = 0;
@@ -1090,14 +1181,26 @@
                 if (!password) throw new Error('请输入主密码');
                 const base64 = document.getElementById('cipherText').value.trim();
                 if (!base64) throw new Error('请在文本框中粘贴 Base64 密文，或先上传 .enc 文件（文件过大请使用文件解密标签）');
-                const expectedFingerprint = document.getElementById('cipherFingerprint').value.trim();
+                // ★ 修复 16：指纹比较前统一规范化（去空白、转小写）。
+                //   原来直接字符串比对，用户粘大写/带空格的指纹就被判"数据已损坏或密码错误"。
+                const rawFingerprint = document.getElementById('cipherFingerprint').value;
+                const expectedFingerprint = rawFingerprint.replace(/[^0-9a-fA-F]/g, '').toLowerCase();
+                if (rawFingerprint.trim() && expectedFingerprint.length !== 64) {
+                    throw new Error(`指纹格式不正确：应为 64 位十六进制（SHA-256），当前有效字符 ${expectedFingerprint.length} 位。`);
+                }
                 const fullCipher = fromBase64(base64);
                 if (expectedFingerprint) {
                     const computed = uint8ToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', fullCipher)));
-                    if (computed !== expectedFingerprint) throw new Error(`指纹不匹配：${computed} != ${expectedFingerprint}`);
+                    if (computed !== expectedFingerprint) throw new Error(`指纹不匹配：密文实际指纹 ${computed}，与填写的 ${expectedFingerprint} 不一致。`);
                 }
                 const parsed = parseHeader(fullCipher);
-                const keys = await deriveKey(password, parsed.salt, keyFileBytes, parsed.iterations, '[解密] ');
+                // ★ 修复 17：这原来是静默出错的路径 —— 把"文件加密"产出的密文丢进
+                //   文本框解密，会解出一屏乱码并以 decrypted.txt 下载，看起来"成功"。
+                if (!parsed.isText) {
+                    const origin = parsed.filename ? `原始文件：${parsed.filename}` : '原始内容为二进制';
+                    throw new Error(`这段密文由「文件加密」生成（${origin}），不能按文本解密。请切换到「📂 文件解密」标签处理。`);
+                }
+                const keys = await deriveKey(password, parsed.salt, await resolveKeyFile(), parsed.iterations, '[解密] ');
 
                 const headerBytes = fullCipher.slice(0, parsed.headerLen);
                 // ★ 修复 2：传入 parsed.totalChunks
@@ -1141,8 +1244,31 @@
                 if (!password) throw new Error('请输入主密码');
                 if (!currentFileEncrypt) throw new Error('请先选择文件');
                 const file = currentFileEncrypt;
+
+                // ★ 修复 8：先要保存位置，再做耗时的密钥派生。
+                //   showSaveFilePicker 依赖"用户手势"，约 5 秒后失效；原顺序是先 await
+                //   PBKDF2 再弹窗，迭代次数调高时必然抛 SecurityError（Must be handling
+                //   a user gesture），表现出来就是"点加密没反应/加密不了"。
+                let fileHandle = null;
+                if (window.showSaveFilePicker) {
+                    try {
+                        fileHandle = await showSaveFilePicker({
+                            suggestedName: file.name + '.enc',
+                            types: [{ description: '加密文件', accept: { 'application/octet-stream': ['.enc'] } }]
+                        });
+                    } catch (e) {
+                        if (e.name === 'AbortError') {
+                            showResult('已取消保存，未写入任何数据。', null, null, false);
+                            return;
+                        }
+                        // 嵌在 iframe / 无权限等场景：降级为 Blob 下载，而不是直接失败
+                        console.warn('showSaveFilePicker 不可用，降级为 Blob 下载:', e);
+                        fileHandle = null;
+                    }
+                }
+
                 const salt = crypto.getRandomValues(new Uint8Array(16));
-                const keys = await deriveKey(password, salt, keyFileBytes, iterations, '[文件加密] ');
+                const keys = await deriveKey(password, salt, await resolveKeyFile(), iterations, '[文件加密] ');
                 const meta = { isText: false, filename: file.name, mime: file.type || 'application/octet-stream', salt, compressed: false };
                 const fileStream = file.stream();
                 const encryptStream = new EncryptStream(keys, meta, chunkSize, iterations,
@@ -1153,11 +1279,25 @@
                     file.size
                 );
 
-                if (window.showSaveFilePicker) {
-                    const fileHandle = await showSaveFilePicker({ suggestedName: file.name + '.enc', types: [{ description: '加密文件', accept: { 'application/octet-stream': ['.enc'] } }] });
+                if (fileHandle) {
+                    // ★ 修复 19：保存名与源文件同名时，读写指向同一文件，createWritable 会把
+                    //   源文件截断，等于边读边毁 —— 最后源文件和密文一起报废。
+                    if (fileHandle.name === file.name) {
+                        throw new Error(`保存文件名不能与源文件相同（${file.name}），否则会覆盖源文件。请换一个文件名。`);
+                    }
                     const writable = await fileHandle.createWritable();
-                    await fileStream.pipeThrough(encryptStream).pipeTo(writable);
-                    await writable.close();
+                    try {
+                        // ★ 修复 9：pipeTo 默认会自动 close 目标流，之后再 close() 会抛
+                        //   "Cannot close a CLOSED writable stream"，导致文件其实已经写好了、
+                        //   UI 却报"加密失败"。用 preventClose 把关闭权交回来，自己 close 一次。
+                        await fileStream.pipeThrough(encryptStream).pipeTo(writable, { preventClose: true });
+                        await writable.close();
+                    } catch (err) {
+                        // ★ 修复 20：中途失败（密码错、磁盘满、块数自检失败）必须 abort，
+                        //   否则写了一半的 .enc 会留在目标位置，看起来像"加密成功"。
+                        try { await writable.abort(); } catch (_) { }
+                        throw err;
+                    }
                     showResult(`✅ 加密完成\n文件: ${file.name}.enc`, null, null, true); sizeInfo.textContent = '加密完成';
                 } else {
                     const reader = fileStream.pipeThrough(encryptStream).getReader();
@@ -1193,34 +1333,55 @@
                 if (!password) throw new Error('请输入主密码');
                 if (!currentFileDecrypt) throw new Error('请先选择要解密的 .enc 文件');
                 const file = currentFileDecrypt;
-                const headerSlice = await file.slice(0, 8192).arrayBuffer();
+                // ★ 修复 11：头部读取上限从 8KB 放宽（长文件名会让头部超过 8KB 而被误判为损坏）
+                const headerSlice = await file.slice(0, Math.min(file.size, HEADER_READ_LIMIT)).arrayBuffer();
                 const headerBytes = new Uint8Array(headerSlice);
                 const parsed = parseHeader(headerBytes);
-                const keys = await deriveKey(password, parsed.salt, keyFileBytes, parsed.iterations, '[文件解密] ');
-                const suggestedName = parsed.filename || 'decrypted.bin';
+                // ★ 修复 21：文本模式密文（无文件名）原来一律命名 decrypted.bin
+                const suggestedName = sanitizeFilename(parsed.filename)
+                    || (parsed.isText ? 'decrypted.txt' : 'decrypted.bin');
 
-                const authHeader = headerBytes.slice(0, parsed.headerLen);
-
+                // ★ 修复 8：先选保存位置，再派生密钥（避免用户手势过期）
+                let fileHandle = null;
                 if (window.showSaveFilePicker) {
-                    // ★ 修复 5：去掉 types（' .*' 不是合法扩展名），让用户自己命名
-                    const fileHandle = await showSaveFilePicker({ suggestedName: suggestedName });
+                    try {
+                        // ★ 修复 5：去掉 types（' .*' 不是合法扩展名），让用户自己命名
+                        fileHandle = await showSaveFilePicker({ suggestedName: suggestedName });
+                    } catch (e) {
+                        if (e.name === 'AbortError') {
+                            showResult('已取消保存，未写入任何数据。', null, null, false);
+                            return;
+                        }
+                        console.warn('showSaveFilePicker 不可用，降级为 Blob 下载:', e);
+                        fileHandle = null;
+                    }
+                }
+
+                const keys = await deriveKey(password, parsed.salt, await resolveKeyFile(), parsed.iterations, '[文件解密] ');
+                const authHeader = headerBytes.slice(0, parsed.headerLen);
+                const restStream = file.slice(parsed.headerLen).stream();
+                // ★ 修复 2：传入 parsed.totalChunks
+                const decryptStream = new DecryptStream(keys, (processed, total) => {
+                    const pct = Math.min(100, (processed / total) * 100);
+                    document.getElementById('progressFillDecrypt').style.width = pct + '%';
+                }, file.size - parsed.headerLen, authHeader, parsed.chunkSize, parsed.totalChunks);
+
+                if (fileHandle) {
+                    if (fileHandle.name === file.name) {
+                        throw new Error(`保存文件名不能与密文文件相同（${file.name}），否则会覆盖源文件。请换一个文件名。`);
+                    }
                     const writable = await fileHandle.createWritable();
-                    const restStream = file.slice(parsed.headerLen).stream();
-                    // ★ 修复 2：传入 parsed.totalChunks
-                    const decryptStream = new DecryptStream(keys, (processed, total) => {
-                        const pct = Math.min(100, (processed / total) * 100);
-                        document.getElementById('progressFillDecrypt').style.width = pct + '%';
-                    }, file.size - parsed.headerLen, authHeader, parsed.chunkSize, parsed.totalChunks);
-                    await restStream.pipeThrough(decryptStream).pipeTo(writable);
-                    await writable.close();
+                    try {
+                        // ★ 修复 9：同理，pipeTo 已 close 过再 close 会抛错，改为 preventClose + 显式 close
+                        await restStream.pipeThrough(decryptStream).pipeTo(writable, { preventClose: true });
+                        await writable.close();
+                    } catch (err) {
+                        // ★ 修复 20：密码错/密文损坏时不留半截明文在磁盘上
+                        try { await writable.abort(); } catch (_) { }
+                        throw err;
+                    }
                     showResult(`✅ 解密完成\n文件: ${suggestedName}`, null, null, true); sizeInfo.textContent = '解密完成';
                 } else {
-                    const restStream = file.slice(parsed.headerLen).stream();
-                    // ★ 修复 2：传入 parsed.totalChunks
-                    const decryptStream = new DecryptStream(keys, (processed, total) => {
-                        const pct = Math.min(100, (processed / total) * 100);
-                        document.getElementById('progressFillDecrypt').style.width = pct + '%';
-                    }, file.size - parsed.headerLen, authHeader, parsed.chunkSize, parsed.totalChunks);
                     const reader = restStream.pipeThrough(decryptStream).getReader();
                     const chunks = []; let total = 0;
                     while (true) {
