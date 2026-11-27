@@ -42,11 +42,9 @@ This is a browser-based streaming encryption demo (HTML/JS) implementing:
 5. For text, use the Text tab (you may upload a small `.enc` to auto-fill Base64—use File tab for large files).
 6. For files, use the File tab; browsers that support `showSaveFilePicker` will save without copying to memory.
 
-### 在线访问 / Live
+### 访问网站 / Live sites
 
-- **https://mcsc2009.github.io/professional-encryption/**（GitHub Pages，随 `main` 分支自动更新）
-
-> 只有这一个入口，没有镜像站。
+- GitHub Pages（与 `main` 分支自动同步）：https://mcsc2009.github.io/professional-encryption/
 
 ## 修复记录 / Fix log
 
