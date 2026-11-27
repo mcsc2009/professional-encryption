@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>专业级加密 · v0x06 修复版（手机端下载出口 / 保存失败不再死路）</title>
+    <title>专业级加密 · v0x07 修复版（手机端读文件兼容 / 保存出口）</title>
     <style>
         * { box-sizing: border-box; }
         body {
@@ -101,8 +101,8 @@
 </head>
 <body>
     <div class="container">
-        <h1>🔐 专业级加密 · v0x06 修复版</h1>
-        <div class="sub">头部认证 · 块大小 DoS 防护 · 截断检测 · Base64 容错 · 密钥擦除修正 · 文件类型显示 · <strong>保存流 / 大文件缓冲 / 密钥文件竞态 / 文件名注入 / 手机端下载出口</strong></div>
+        <h1>🔐 专业级加密 · v0x07 修复版</h1>
+        <div class="sub">头部认证 · 块大小 DoS 防护 · 截断检测 · Base64 容错 · 密钥擦除修正 · 文件类型显示 · <strong>保存流 / 大文件缓冲 / 密钥文件竞态 / 手机端下载出口 / 手机端读文件兼容</strong></div>
 
         <div id="compatCheck" class="status-ok">✅ Web Crypto API 可用 · 支持流式</div>
 
@@ -434,6 +434,8 @@
         const DEFAULT_CHUNK_SIZE = 1024 * 1024;
         // ★ 修复 11：文件名/MIME 长度上限各 65535，头部最大约 131KB，原来只读 8KB 会截断
         const HEADER_READ_LIMIT = 256 * 1024;
+        // ★ 修复 25：手机端整份读入的上限，超过就退回流式（桌面大文件不吃内存）
+        const INMEM_LIMIT = 64 * 1024 * 1024;
 
         // ================================================================
         // 密钥派生
@@ -979,6 +981,61 @@
             return { password, iterations: clamped, chunkSize, enableCompress };
         }
 
+        // ★ 修复 25：整份读取文件。Chromium 里 arrayBuffer() 与 FileReader 走的是两条不同的
+        //   底层读路径，某些 Android 定制内核只坏其中一条，所以留一级回退。
+        function readWholeFile(file) {
+            return new Promise((resolve, reject) => {
+                (async () => {
+                    try {
+                        resolve(new Uint8Array(await file.arrayBuffer()));
+                        return;
+                    } catch (e) {
+                        console.warn('file.arrayBuffer() 读取失败，改用 FileReader:', e);
+                    }
+                    try {
+                        const fr = new FileReader();
+                        fr.onload = () => resolve(new Uint8Array(fr.result));
+                        fr.onerror = () => reject(fr.error || new Error('FileReader 读取失败'));
+                        fr.readAsArrayBuffer(file);
+                    } catch (e) {
+                        reject(e);
+                    }
+                })();
+            });
+        }
+
+        // 把内存字节包成单块流，供 TransformStream 管道使用
+        function bytesToStream(bytes) {
+            return new ReadableStream({
+                start(c) {
+                    if (bytes.length) c.enqueue(bytes);
+                    c.close();
+                }
+            });
+        }
+
+        // ★ 修复 25：把浏览器抛出的晦涩 DOMException 翻译成用户看得懂、能动手处理的话
+        function friendlyFileError(e) {
+            const name = (e && e.name) || '';
+            const msg = (e && e.message) || String(e);
+            if (name === 'NetworkError' || /network error/i.test(msg)) {
+                return '读取文件时出错（NetworkError）。\n\n' +
+                    '最常见的原因是：文件还在网盘/云盘里，没有真正下载到手机本地；' +
+                    '或者系统已经收回了对这个文件的访问权限。\n\n' +
+                    '请把 .enc 先保存到「本地存储 / 下载」目录，再重新选择一次文件。';
+            }
+            if (name === 'NotReadableError') {
+                return '系统不允许读取这个文件（NotReadableError）。请把它复制到手机本地存储后重试。';
+            }
+            if (name === 'NotFoundError') {
+                return '找不到这个文件（NotFoundError）。文件可能已被移动或删除，请重新选择。';
+            }
+            if (name === 'QuotaExceededError') {
+                return '浏览器存储配额不足（QuotaExceededError）。请清理空间后重试，或改用桌面浏览器。';
+            }
+            return msg;
+        }
+
         function showResult(text, fingerprint, blob, isBinary, matchStatus, isError, retryFn) {
             let finalText = text || '（空结果）';
             const MAX_DISPLAY = 1000;
@@ -1342,7 +1399,14 @@
                 const salt = crypto.getRandomValues(new Uint8Array(16));
                 const keys = await deriveKey(password, salt, await resolveKeyFile(), iterations, '[文件加密] ');
                 const meta = { isText: false, filename: file.name, mime: file.type || 'application/octet-stream', salt, compressed: false };
-                const fileStream = file.stream();
+                // ★ 修复 25：手机端同样整份读入再喂流。既避开 slice/流式读文件的兼容坑，也和
+                //   下面「不分块进内存」的降级路径保持一致（那条路径本来就要全量缓冲）。
+                let inBytes = null;
+                if (!pickerEnabled && file.size <= INMEM_LIMIT) {
+                    try { inBytes = await readWholeFile(file); }
+                    catch (e) { console.warn('整份读取失败，回退到 file.stream():', e); inBytes = null; }
+                }
+                const fileStream = inBytes ? bytesToStream(inBytes) : file.stream();
                 const encryptStream = new EncryptStream(keys, meta, chunkSize, iterations,
                     (processed, total) => {
                         const pct = Math.min(100, (processed / total) * 100);
@@ -1394,9 +1458,10 @@
                     wipeBuffer(full);
                 }
                 document.getElementById('progressFillEncrypt').style.width = '100%';
+                if (inBytes) { wipeBuffer(inBytes); inBytes = null; }
                 wipeBuffer(keys.encKey); wipeBuffer(keys.macKey);
             } catch (e) {
-                console.error('文件加密失败:', e); showResult('加密失败: ' + e.message, null, null, false, null, true);
+                console.error('文件加密失败:', e); showResult('加密失败: ' + friendlyFileError(e), null, null, false, null, true);
             } finally { btn.disabled = false; btn.textContent = '🔒 加密并流式保存 (.enc)'; }
         });
 
@@ -1412,9 +1477,28 @@
                 if (!password) throw new Error('请输入主密码');
                 if (!currentFileDecrypt) throw new Error('请先选择要解密的 .enc 文件');
                 const file = currentFileDecrypt;
-                // ★ 修复 11：头部读取上限从 8KB 放宽（长文件名会让头部超过 8KB 而被误判为损坏）
-                const headerSlice = await file.slice(0, Math.min(file.size, HEADER_READ_LIMIT)).arrayBuffer();
-                const headerBytes = new Uint8Array(headerSlice);
+                // ★ 修复 25：手机端读文件的兼容层。
+                //   原来无条件用 file.slice(...).arrayBuffer() 读头部、file.slice(headerLen).stream()
+                //   读正文。Android 上（尤其国产浏览器/内置 WebView）对「切片后的 Blob」做 I/O 会直接
+                //   抛 DOMException: network error —— 而同一份文件整体读取是正常的。
+                //   策略：手机端或拿不到 picker 时，先整份读进内存（≤64MB），后续全部基于内存，
+                //   彻底绕开 slice 与流式读文件；桌面大文件仍走流式，避免吃内存。
+                let fullBytes = null;
+                let headerBytes = null;
+                if (!pickerEnabled && file.size <= INMEM_LIMIT) {
+                    try {
+                        fullBytes = await readWholeFile(file);
+                        headerBytes = fullBytes.subarray(0, Math.min(fullBytes.length, HEADER_READ_LIMIT));
+                    } catch (e) {
+                        console.warn('整份读取失败，回退到切片读取:', e);
+                        fullBytes = null;
+                    }
+                }
+                if (!headerBytes) {
+                    // ★ 修复 11：头部读取上限从 8KB 放宽（长文件名会让头部超过 8KB 而被误判为损坏）
+                    const headerSlice = await file.slice(0, Math.min(file.size, HEADER_READ_LIMIT)).arrayBuffer();
+                    headerBytes = new Uint8Array(headerSlice);
+                }
                 const parsed = parseHeader(headerBytes);
                 // ★ 修复 21：文本模式密文（无文件名）原来一律命名 decrypted.bin
                 const suggestedName = sanitizeFilename(parsed.filename)
@@ -1445,7 +1529,9 @@
 
                 const keys = await deriveKey(password, parsed.salt, await resolveKeyFile(), parsed.iterations, '[文件解密] ');
                 const authHeader = headerBytes.slice(0, parsed.headerLen);
-                const restStream = file.slice(parsed.headerLen).stream();
+                const restStream = fullBytes
+                    ? bytesToStream(fullBytes.subarray(parsed.headerLen))
+                    : file.slice(parsed.headerLen).stream();
                 // ★ 修复 2：传入 parsed.totalChunks
                 const decryptStream = new DecryptStream(keys, (processed, total) => {
                     const pct = Math.min(100, (processed / total) * 100);
@@ -1490,9 +1576,10 @@
                     wipeBuffer(full);
                 }
                 document.getElementById('progressFillDecrypt').style.width = '100%';
+                if (fullBytes) { wipeBuffer(fullBytes); fullBytes = null; }
                 wipeBuffer(keys.encKey); wipeBuffer(keys.macKey);
             } catch (e) {
-                console.error('文件解密失败:', e); showResult('解密失败: ' + e.message, null, null, false, null, true);
+                console.error('文件解密失败:', e); showResult('解密失败: ' + friendlyFileError(e), null, null, false, null, true);
             } finally { btn.disabled = false; btn.textContent = '🔓 解密并流式保存原文件'; }
         });
     </script>

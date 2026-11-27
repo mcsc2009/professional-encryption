@@ -1,7 +1,7 @@
 # 专业级加密（Professional Encryption）
 
 > 双语说明：下面内容同时包含中文与英文（English）。
-> 当前版本 / Current version：**v0x06**（密文格式仍为 `v0x03`，旧密文可直接解密）
+> 当前版本 / Current version：**v0x07**（密文格式仍为 `v0x03`，旧密文可直接解密）
 
 在线使用 / Live demo：**https://mcsc2009.github.io/professional-encryption/**
 
@@ -48,6 +48,20 @@ This is a browser-based streaming encryption demo (HTML/JS) implementing:
 - Netlify 镜像：https://jiamizhe.netlify.app/
 
 ## 修复记录 / Fix log
+
+### v0x07
+
+手机端选完 `.enc` 点解密，报 `解密失败: network error`。这是 Android（尤其国产浏览器与内置 WebView）对**切片后的 Blob 做 I/O** 时的老毛病：`file.slice(...).arrayBuffer()` 与 `file.slice(n).stream()` 都会直接抛 `DOMException: NetworkError`，而同一份文件整体读取完全正常。
+
+On Android, reading a *sliced* blob (`file.slice(...).arrayBuffer()` / `.stream()`) can throw `DOMException: NetworkError`, while reading the whole file works fine.
+
+- **手机端改为整份读入**（≤64MB）：一次 `file.arrayBuffer()` 拿到全部字节，头部解析、正文解密、进度计算全部基于内存，彻底不碰 `slice()` 与文件流
+- **三级读取回退**：`file.arrayBuffer()` → `FileReader.readAsArrayBuffer()`（Chromium 里这是两条不同的底层读路径，某些定制内核只坏一条）→ 切片流式
+- **加密同理**：手机端也先整份读入再喂给加密流，不再依赖 `file.stream()`
+- **错误可读**：`NetworkError` / `NotReadableError` / `NotFoundError` / `QuotaExceededError` 分别给出中文说明与可操作建议（例如"文件还在网盘里，先保存到本地再选"），不再是英文异常名
+- **内存擦除**：内存副本用完即覆写归零，不留在堆里
+
+桌面端不受影响：能用 picker 就走零拷贝流式保存，大文件依然流式处理不吃内存。
 
 ### v0x06
 
