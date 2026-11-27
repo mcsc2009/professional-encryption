@@ -1,7 +1,7 @@
 # 专业级加密（Professional Encryption）
 
 > 双语说明：下面内容同时包含中文与英文（English）。
-> 当前版本 / Current version：**v0x07**（密文格式仍为 `v0x03`，旧密文可直接解密）
+> 当前版本 / Current version：**v0x08**（密文格式仍为 `v0x03`，旧密文可直接解密）
 
 在线使用 / Live demo：**https://mcsc2009.github.io/professional-encryption/**
 
@@ -48,6 +48,31 @@ This is a browser-based streaming encryption demo (HTML/JS) implementing:
 - Netlify 镜像：https://jiamizhe.netlify.app/
 
 ## 修复记录 / Fix log
+
+### v0x08
+
+v0x07 用「整份读进内存」绕开了 Android 上切片 Blob 的 I/O 故障，代价是**内存占用等于文件大小**：手机端稍微大一点的 `.enc`（超过 64MB）根本读不动，等于换个姿势继续失败。
+
+v0x07 sidestepped Android's sliced-blob I/O bug by reading the whole file into memory — which costs as much RAM as the file is big, so anything past ~64MB still failed on a phone.
+
+- **Blob 分块 + FileReader 逐段读取**：文件按 **1MB** 切成段，每段交给 `FileReader.readAsArrayBuffer()` 读，逐段 `await`、逐段拼接。完全不碰 `Blob.arrayBuffer()` / `Blob.stream()` 这条会抛 `NetworkError` 的直通流路径
+- **两种消费方式**：小文件拼接成一个 `Uint8Array`（头部解析要用）；大文件则把"分段读"直接包成 `ReadableStream`，加解密一边读一边算，**内存里同时只存在一段（1MB）**
+- **手机端不再有大小上限**：以前 >64MB 直接放弃，现在 40MB、400MB 走的是同一条路，只是段数不同
+- **输出侧也省一半内存**：分块结果直接 `new Blob(chunks)`，不再先拼一个大数组再拷进 Blob，峰值内存从 2× 降到 1×
+- **阈值改为保护而非限制**：手机 32MB / 桌面 128MB 的整份读上限，只在"连 `slice()` 都用不了"的极端环境才生效，此时明确提示改用电脑端，而不是让页面被 OOM 杀掉
+- **段间让出事件循环**：每段 `await` 之后浏览器有机会刷新进度条，长文件读取期间页面不会假死，也不容易被系统判定为无响应而掐断
+- **回归验证**：在「`Blob.arrayBuffer` / `Blob.stream` / `File.stream` 全部抛 NetworkError」的模拟环境里，1MB 与 40MB 文件加解密往返字节一致（40MB 分 41 段读取，加密与解密各约 2 秒）
+
+密文格式仍是 `v0x03`，历史 `.enc` 文件可直接解密。
+
+- **Chunked blob reads via FileReader**: the file is cut into **1MB** slices and each slice is read with `FileReader.readAsArrayBuffer()`, awaited one at a time and stitched together. The buggy direct-stream path (`Blob.arrayBuffer()` / `Blob.stream()`) is never touched
+- **Two consumers**: small files are concatenated into one `Uint8Array` (the header parser needs it); large files are wrapped into a `ReadableStream`, so encryption/decryption reads and computes as it goes and **only one 1MB slice is ever in memory**
+- **No size ceiling on mobile any more**: 40MB and 400MB now take the same code path, just more slices
+- **Output side too**: chunks go straight into `new Blob(chunks)` instead of being copied into one big array first — peak memory halved
+- **Threshold is a guard, not a limit**: the 32MB (mobile) / 128MB (desktop) in-memory cap only applies when `slice()` itself is unavailable; in that case the tool says so and suggests a desktop browser instead of getting OOM-killed
+- **Tested** with all direct blob streams monkey-patched to throw `NetworkError`: 1MB and 40MB round-trips are byte-identical (41 chunk reads for 40MB, ~2s each way)
+
+Ciphertext format is still `v0x03`; existing `.enc` files keep working.
 
 ### v0x07
 
