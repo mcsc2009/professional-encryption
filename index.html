@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>专业级加密 · v0x07 修复版（手机端读文件兼容 / 保存出口）</title>
+    <title>专业级加密 · v0x08（Blob 分块 + FileReader 逐段读取 / 手机端兼容）</title>
     <style>
         * { box-sizing: border-box; }
         body {
@@ -101,7 +101,7 @@
 </head>
 <body>
     <div class="container">
-        <h1>🔐 专业级加密 · v0x07 修复版</h1>
+        <h1>🔐 专业级加密 · v0x08</h1>
         <div class="sub">头部认证 · 块大小 DoS 防护 · 截断检测 · Base64 容错 · 密钥擦除修正 · 文件类型显示 · <strong>保存流 / 大文件缓冲 / 密钥文件竞态 / 手机端下载出口 / 手机端读文件兼容</strong></div>
 
         <div id="compatCheck" class="status-ok">✅ Web Crypto API 可用 · 支持流式</div>
@@ -434,8 +434,13 @@
         const DEFAULT_CHUNK_SIZE = 1024 * 1024;
         // ★ 修复 11：文件名/MIME 长度上限各 65535，头部最大约 131KB，原来只读 8KB 会截断
         const HEADER_READ_LIMIT = 256 * 1024;
-        // ★ 修复 25：手机端整份读入的上限，超过就退回流式（桌面大文件不吃内存）
-        const INMEM_LIMIT = 64 * 1024 * 1024;
+        // ★ 修复 25 / 26：整份读入内存的上限。超过就只走分块流式，
+        //   绝不把整份文件塞进内存。手机内存小，拼一份大 Uint8Array 容易把 WebView
+        //   顶爆，所以降到 32MB；桌面放宽到 128MB。（仅在"连分段读都做不到"时才会用到）
+        let INMEM_LIMIT = 128 * 1024 * 1024;
+        // ★ 修复 26：读文件的固定段长。1MB 是经验值：FileReader 单次回调开销可忽略，
+        //   又足够小，让进度条和 UI 有刷新机会。
+        const FR_CHUNK = 1024 * 1024;
 
         // ================================================================
         // 密钥派生
@@ -867,6 +872,8 @@
         //   点加密 → 立刻抛 AbortError → 页面显示"已取消保存" → 用户既没看到对话框，
         //   也没拿到文件，而密文根本没开始算。所以手机端直接跳过 picker 走下载。
         const IS_MOBILE_UA = isMobileDevice();
+        // ★ 修复 26：手机端的整份读入阈值调小（见 INMEM_LIMIT 定义处）
+        if (IS_MOBILE_UA) INMEM_LIMIT = 32 * 1024 * 1024;
         // 用 let：一旦用户点了「改为直接下载」，说明 picker 在这台设备上不可靠，
         // 本次会话后续操作全部直接走下载，不再让他每次都点两下。
         let pickerEnabled = (typeof window.showSaveFilePicker === 'function') && window.isSecureContext && !IS_MOBILE_UA;
@@ -981,27 +988,102 @@
             return { password, iterations: clamped, chunkSize, enableCompress };
         }
 
-        // ★ 修复 25：整份读取文件。Chromium 里 arrayBuffer() 与 FileReader 走的是两条不同的
-        //   底层读路径，某些 Android 定制内核只坏其中一条，所以留一级回退。
-        function readWholeFile(file) {
+        // ================================================================
+        // ★ 修复 26：Blob 分块 + FileReader 逐段读取
+        // ----------------------------------------------------------------
+        // 背景：Blob.arrayBuffer() / Blob.stream() / File.stream() 走的是浏览器内部那条
+        //   "文件直通流"路径，在部分 Android 定制内核（国产浏览器、系统 WebView、
+        //   云盘/网盘虚拟文件、被系统回收权限的 content:// 文件）上会直接抛
+        //   DOMException: NetworkError —— 同一份文件用 FileReader 读却完全正常。
+        //   这是两个不同的底层实现，坏的常常只是其中一个，所以：
+        //   ① 一律把文件切成固定 1MB 的段，每段交给 FileReader.readAsArrayBuffer；
+        //   ② 逐段 await、逐段拼接，段间让出事件循环，长任务不容易被系统掐断；
+        //   ③ 需要流式时（大文件），把"分段读"包装成 ReadableStream，内存里只留一段。
+        // ================================================================
+
+        // 用 FileReader 读一个 Blob（通常是一段切片），返回 Uint8Array
+        function readBlobByFileReader(blob) {
             return new Promise((resolve, reject) => {
-                (async () => {
-                    try {
-                        resolve(new Uint8Array(await file.arrayBuffer()));
+                const fr = new FileReader();
+                fr.onload = () => {
+                    const r = fr.result;
+                    if (!(r instanceof ArrayBuffer)) {
+                        reject(new Error('FileReader 没有返回二进制数据，可能是文件已被移动或权限被收回。'));
                         return;
-                    } catch (e) {
-                        console.warn('file.arrayBuffer() 读取失败，改用 FileReader:', e);
                     }
-                    try {
-                        const fr = new FileReader();
-                        fr.onload = () => resolve(new Uint8Array(fr.result));
-                        fr.onerror = () => reject(fr.error || new Error('FileReader 读取失败'));
-                        fr.readAsArrayBuffer(file);
-                    } catch (e) {
-                        reject(e);
-                    }
-                })();
+                    resolve(new Uint8Array(r));
+                };
+                fr.onerror = () => reject(fr.error || new Error('FileReader 读取失败'));
+                fr.onabort = () => reject(new Error('文件读取被中断'));
+                try { fr.readAsArrayBuffer(blob); } catch (e) { reject(e); }
             });
+        }
+
+        // 探测 slice 是否可用（只要构造切片就抛错，就别再指望分段读了）
+        function canSliceBlob(file) {
+            try {
+                const b = file.slice(0, Math.min(1, file.size));
+                return b instanceof Blob && b.size === Math.min(1, file.size);
+            } catch (_) { return false; }
+        }
+
+        // 分块读取 + 拼接：把整份文件读成一个 Uint8Array
+        async function readWholeFileByChunks(file) {
+            const total = file.size;
+            const out = new Uint8Array(total);
+            let offset = 0;
+            while (offset < total) {
+                const end = Math.min(offset + FR_CHUNK, total);
+                const part = await readBlobByFileReader(file.slice(offset, end));
+                if (!part.length) {
+                    throw new Error(`读取在第 ${offset} 字节处意外结束（文件可能已被移动、被删除，或访问权限被系统收回）。`);
+                }
+                out.set(part, offset);
+                offset += part.length;
+            }
+            return out;
+        }
+
+        // 分段读取包装成流：[start, end) 区间，内存里同时只存在一段
+        function fileReaderStream(file, start, end, chunkSize) {
+            const CH = chunkSize || FR_CHUNK;
+            let pos = start;
+            return new ReadableStream({
+                async pull(controller) {
+                    if (pos >= end) { controller.close(); return; }
+                    const to = Math.min(pos + CH, end);
+                    try {
+                        const bytes = await readBlobByFileReader(file.slice(pos, to));
+                        if (!bytes.length) {
+                            controller.error(new Error(`读取在第 ${pos} 字节处意外结束（文件可能已被移动或权限被收回）。`));
+                            return;
+                        }
+                        pos = to;
+                        controller.enqueue(bytes);
+                    } catch (e) {
+                        controller.error(e);
+                    }
+                }
+            });
+        }
+
+        // ★ 修复 25 / 26：整份读取文件，三级回退。
+        //   ① 分块 + FileReader 拼接（最兼容，绕开 Blob 直通流）
+        //   ② Blob.arrayBuffer()（原生快路径）
+        //   ③ 整份 FileReader（最后兜底）
+        async function readWholeFile(file) {
+            if (canSliceBlob(file)) {
+                try { return await readWholeFileByChunks(file); }
+                catch (e) { console.warn('分块读取失败，改用 file.arrayBuffer():', e); }
+            }
+            try { return new Uint8Array(await file.arrayBuffer()); }
+            catch (e) { console.warn('file.arrayBuffer() 读取失败，改用 FileReader 整份读取:', e); }
+            try { return await readBlobByFileReader(file); }
+            catch (e) {
+                // ★ 修复 26：三种读法全挂时，给一句带"读取文件"字样的可读原因，
+                //   而不是把裸 DOMException 甩给用户
+                throw new Error(`读取文件失败（${(e && e.message) || e}）。文件可能不在本机、或访问权限已被系统收回。`);
+            }
         }
 
         // 把内存字节包成单块流，供 TransformStream 管道使用
@@ -1022,7 +1104,7 @@
                 return '读取文件时出错（NetworkError）。\n\n' +
                     '最常见的原因是：文件还在网盘/云盘里，没有真正下载到手机本地；' +
                     '或者系统已经收回了对这个文件的访问权限。\n\n' +
-                    '请把 .enc 先保存到「本地存储 / 下载」目录，再重新选择一次文件。';
+                    '请把文件先保存到「本地存储 / 下载」目录，再重新选择一次。';
             }
             if (name === 'NotReadableError') {
                 return '系统不允许读取这个文件（NotReadableError）。请把它复制到手机本地存储后重试。';
@@ -1399,14 +1481,43 @@
                 const salt = crypto.getRandomValues(new Uint8Array(16));
                 const keys = await deriveKey(password, salt, await resolveKeyFile(), iterations, '[文件加密] ');
                 const meta = { isText: false, filename: file.name, mime: file.type || 'application/octet-stream', salt, compressed: false };
-                // ★ 修复 25：手机端同样整份读入再喂流。既避开 slice/流式读文件的兼容坑，也和
-                //   下面「不分块进内存」的降级路径保持一致（那条路径本来就要全量缓冲）。
+                // ★ 修复 25 / 26：输入流的来源分三档
+                //   ① 桌面 picker 路径：file.stream()，真正零拷贝的流式，最省内存；
+                //   ② 手机端 / 无 picker：Blob 分块 + FileReader 逐段读取包成流，
+                //      内存里只保留 1MB 一段，也不碰 Blob.stream()（Android 上会抛 NetworkError）；
+                //   ③ 连 slice 都用不了：只能整份读进内存再包成单块流。
                 let inBytes = null;
-                if (!pickerEnabled && file.size <= INMEM_LIMIT) {
-                    try { inBytes = await readWholeFile(file); }
-                    catch (e) { console.warn('整份读取失败，回退到 file.stream():', e); inBytes = null; }
+                let fileStream;
+                if (pickerEnabled) {
+                    try { fileStream = file.stream(); }
+                    catch (e) {
+                        console.warn('file.stream() 不可用，改用分块读取:', e);
+                        fileStream = canSliceBlob(file)
+                            ? fileReaderStream(file, 0, file.size, FR_CHUNK)
+                            : bytesToStream(await readWholeFile(file));
+                    }
+                } else if (canSliceBlob(file)) {
+                    // ★ 修复 26：先试读 1KB。有的 Android 内核 slice() 能正常构造，
+                    //   真去读才抛 NetworkError —— 等 40MB 文件读到一半才发现就太晚了。
+                    try {
+                        await readBlobByFileReader(file.slice(0, Math.min(1024, file.size)));
+                        fileStream = fileReaderStream(file, 0, file.size, FR_CHUNK);
+                    } catch (e) {
+                        console.warn('分段读取探测失败，改为整份读取:', e);
+                        if (file.size > INMEM_LIMIT) throw e;
+                        inBytes = await readWholeFile(file);
+                        fileStream = bytesToStream(inBytes);
+                    }
+                } else {
+                    if (file.size > INMEM_LIMIT) {
+                        throw new Error(
+                            `当前浏览器不支持分段读取文件，而文件又有 ${(file.size / 1048576).toFixed(1)}MB，` +
+                            `一次性读入内存很可能失败。\n\n请改用电脑端浏览器加密，或换一个手机浏览器（Chrome / Edge / Firefox）重试。`
+                        );
+                    }
+                    inBytes = await readWholeFile(file);
+                    fileStream = bytesToStream(inBytes);
                 }
-                const fileStream = inBytes ? bytesToStream(inBytes) : file.stream();
                 const encryptStream = new EncryptStream(keys, meta, chunkSize, iterations,
                     (processed, total) => {
                         const pct = Math.min(100, (processed / total) * 100);
@@ -1441,11 +1552,9 @@
                     while (true) {
                         const { value, done } = await reader.read(); if (done) break; chunks.push(value); total += value.length;
                     }
-                    const full = new Uint8Array(total); let pos = 0;
-                    for (const c of chunks) { full.set(c, pos); pos += c.length; }
-                    const blob = new Blob([full], { type: 'application/octet-stream' });
+                    const blob = new Blob(chunks, { type: 'application/octet-stream' });
                     currentDownloadFilename = file.name + '.enc';
-                    const kb = (full.length / 1024).toFixed(1);
+                    const kb = (total / 1024).toFixed(1);
                     showResult(
                         `✅ 加密完成\n文件: ${currentDownloadFilename}\n大小: ${kb} KB\n\n` +
                         `已尝试自动下载。如果浏览器没有弹出下载（手机端很常见），请点下面的「⬇️ 保存文件」。`,
@@ -1455,7 +1564,8 @@
                     sizeInfo.textContent = `加密后 ${kb} KB`;
                     tryAutoDownload(blob, currentDownloadFilename);
                     scrollToResult();
-                    wipeBuffer(full);
+                    // ★ 修复 26：分块直接交给 Blob 后，就地擦除每块，不再保留一份整文件拷贝
+                    for (const c of chunks) wipeBuffer(c);
                 }
                 document.getElementById('progressFillEncrypt').style.width = '100%';
                 if (inBytes) { wipeBuffer(inBytes); inBytes = null; }
@@ -1477,27 +1587,44 @@
                 if (!password) throw new Error('请输入主密码');
                 if (!currentFileDecrypt) throw new Error('请先选择要解密的 .enc 文件');
                 const file = currentFileDecrypt;
-                // ★ 修复 25：手机端读文件的兼容层。
+                // ★ 修复 25 / 26：读文件的兼容层。
                 //   原来无条件用 file.slice(...).arrayBuffer() 读头部、file.slice(headerLen).stream()
-                //   读正文。Android 上（尤其国产浏览器/内置 WebView）对「切片后的 Blob」做 I/O 会直接
-                //   抛 DOMException: network error —— 而同一份文件整体读取是正常的。
-                //   策略：手机端或拿不到 picker 时，先整份读进内存（≤64MB），后续全部基于内存，
-                //   彻底绕开 slice 与流式读文件；桌面大文件仍走流式，避免吃内存。
+                //   读正文。Android 上（尤其国产浏览器/内置 WebView）对「切片后的 Blob」做直通 I/O
+                //   会直接抛 DOMException: network error —— 同一份文件用 FileReader 读却正常。
+                //   现在三档：
+                //   ① 桌面 picker：原生切片流，真流式、内存占用最小；
+                //   ② 手机端 / 无 picker：Blob 分块 + FileReader 逐段读取并包成流，
+                //      内存里只留 1MB 一段，任意大小都能解，且完全不碰 Blob 直通流；
+                //   ③ 连 slice 都不可用：整份 FileReader 读进内存（受 INMEM_LIMIT 约束）。
+                const CAN_SLICE = canSliceBlob(file);
                 let fullBytes = null;
                 let headerBytes = null;
-                if (!pickerEnabled && file.size <= INMEM_LIMIT) {
+                if (CAN_SLICE) {
                     try {
+                        // ★ 修复 11：头部读取上限从 8KB 放宽（长文件名会让头部超过 8KB 而被误判为损坏）
+                        headerBytes = await readBlobByFileReader(
+                            file.slice(0, Math.min(file.size, HEADER_READ_LIMIT))
+                        );
+                        // 小文件（≤256KB）这一读其实已经是全文了，后面别再读第二遍
+                        if (file.size <= HEADER_READ_LIMIT) fullBytes = headerBytes;
+                    } catch (e) {
+                        // ★ 修复 26：有些 Android 内核 slice 能构造、真去读却抛 NetworkError。
+                        //   这一步失败说明分段读在这台设备上不可靠，退回"整份读"再试一次，
+                        //   而不是把异常直接甩给用户。
+                        console.warn('分段读取头部失败，改为整份读取:', e);
+                        if (file.size > INMEM_LIMIT) throw e;
                         fullBytes = await readWholeFile(file);
                         headerBytes = fullBytes.subarray(0, Math.min(fullBytes.length, HEADER_READ_LIMIT));
-                    } catch (e) {
-                        console.warn('整份读取失败，回退到切片读取:', e);
-                        fullBytes = null;
                     }
-                }
-                if (!headerBytes) {
-                    // ★ 修复 11：头部读取上限从 8KB 放宽（长文件名会让头部超过 8KB 而被误判为损坏）
-                    const headerSlice = await file.slice(0, Math.min(file.size, HEADER_READ_LIMIT)).arrayBuffer();
-                    headerBytes = new Uint8Array(headerSlice);
+                } else {
+                    if (file.size > INMEM_LIMIT) {
+                        throw new Error(
+                            `当前浏览器不支持分段读取文件，而文件又有 ${(file.size / 1048576).toFixed(1)}MB，` +
+                            `一次性读入内存很可能失败。\n\n请改用电脑端浏览器解密，或换一个手机浏览器（Chrome / Edge / Firefox）重试。`
+                        );
+                    }
+                    fullBytes = await readWholeFile(file);
+                    headerBytes = fullBytes.subarray(0, Math.min(fullBytes.length, HEADER_READ_LIMIT));
                 }
                 const parsed = parseHeader(headerBytes);
                 // ★ 修复 21：文本模式密文（无文件名）原来一律命名 decrypted.bin
@@ -1529,9 +1656,12 @@
 
                 const keys = await deriveKey(password, parsed.salt, await resolveKeyFile(), parsed.iterations, '[文件解密] ');
                 const authHeader = headerBytes.slice(0, parsed.headerLen);
+                // ★ 修复 26：正文流三档——已在内存里就用内存；桌面走原生切片流；
+                //   其余走 FileReader 分块流（内存只占一段，大文件也能解）
                 const restStream = fullBytes
                     ? bytesToStream(fullBytes.subarray(parsed.headerLen))
-                    : file.slice(parsed.headerLen).stream();
+                    : (pickerEnabled ? file.slice(parsed.headerLen).stream()
+                                     : fileReaderStream(file, parsed.headerLen, file.size, FR_CHUNK));
                 // ★ 修复 2：传入 parsed.totalChunks
                 const decryptStream = new DecryptStream(keys, (processed, total) => {
                     const pct = Math.min(100, (processed / total) * 100);
@@ -1559,11 +1689,9 @@
                     while (true) {
                         const { value, done } = await reader.read(); if (done) break; chunks.push(value); total += value.length;
                     }
-                    const full = new Uint8Array(total); let pos = 0;
-                    for (const c of chunks) { full.set(c, pos); pos += c.length; }
-                    const blob = new Blob([full], { type: 'application/octet-stream' });
+                    const blob = new Blob(chunks, { type: 'application/octet-stream' });
                     currentDownloadFilename = suggestedName;
-                    const kb = (full.length / 1024).toFixed(1);
+                    const kb = (total / 1024).toFixed(1);
                     showResult(
                         `✅ 解密完成\n文件: ${suggestedName}\n大小: ${kb} KB\n\n` +
                         `已尝试自动下载。如果浏览器没有弹出下载（手机端很常见），请点下面的「⬇️ 保存文件」。`,
@@ -1573,7 +1701,7 @@
                     sizeInfo.textContent = `解密后 ${kb} KB`;
                     tryAutoDownload(blob, suggestedName);
                     scrollToResult();
-                    wipeBuffer(full);
+                    for (const c of chunks) wipeBuffer(c);
                 }
                 document.getElementById('progressFillDecrypt').style.width = '100%';
                 if (fullBytes) { wipeBuffer(fullBytes); fullBytes = null; }
