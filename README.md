@@ -1,6 +1,9 @@
 # 专业级加密（Professional Encryption）
 
 > 双语说明：下面内容同时包含中文与英文（English）。
+> 当前版本 / Current version：**v0x05**（密文格式仍为 `v0x03`，旧密文可直接解密）
+
+在线使用 / Live demo：**https://mcsc2009.github.io/professional-encryption/**
 
 ## 简介 / Overview
 
@@ -11,6 +14,7 @@
 - PBKDF2 + 可选 HKDF（密钥文件混合）用于密钥派生，分离加密与认证子密钥
 - 可选 Gzip 压缩（兼容性降级）
 - 支持文本与文件的加密/解密 UI，支持 .enc 文件上传用于文本解密
+- 全程在浏览器本地完成，密码与明文**不会**发送到任何服务器
 
 This is a browser-based streaming encryption demo (HTML/JS) implementing:
 
@@ -19,27 +23,72 @@ This is a browser-based streaming encryption demo (HTML/JS) implementing:
 - PBKDF2 + optional HKDF (key-file mixing) with separate keys for encryption and MAC
 - Optional Gzip compression with graceful fallback
 - Text and file encrypt/decrypt UI; supports uploading `.enc` for text decryption
+- Everything runs locally in the browser; passwords and plaintext are never uploaded
 
 
 ## 使用 / Usage
 
-1. 打开 `index.html`（例如本地用静态服务器或直接在浏览器中打开）。
+1. 打开 `index.html`（例如本地用静态服务器或直接在浏览器中打开），或直接访问在线版本。
 2. 在“主密码”中输入密码（不要在不受信环境输入真实密码）。
 3. 可选：加载密钥文件（加密与解密必须使用相同密钥文件）。
 4. 选择迭代次数（PBKDF2），可以点击测速按钮获得推荐值。
 5. 文本加密/解密：在文本页内操作，或上传 `.enc` 文件到文本解密面板（小文件推荐，超过 2MB 建议使用文件解密页）。
 6. 文件加密/解密：使用文件标签拖拽或选择文件，支持 showSaveFilePicker 的浏览器会进行流式保存。
 
-1. Open `index.html` (serve with a static server or open directly).
+1. Open `index.html` (serve with a static server or open directly), or use the live demo above.
 2. Enter a master password (do not use real secrets in untrusted environments).
 3. Optionally load a key-file (must use the same file for encrypt & decrypt if used).
 4. Select PBKDF2 iterations; use the benchmark button to get a recommended value.
 5. For text, use the Text tab (you may upload a small `.enc` to auto-fill Base64—use File tab for large files).
 6. For files, use the File tab; browsers that support `showSaveFilePicker` will save without copying to memory.
 
-### 或者...访问网站 / or...visit a website
+### 访问网站 / Live sites
 
-https://jiamizhe.netlify.app/
+- GitHub Pages（与 `main` 分支自动同步）：https://mcsc2009.github.io/professional-encryption/
+- Netlify 镜像：https://jiamizhe.netlify.app/
+
+## 修复记录 / Fix log
+
+### v0x05
+
+上一版存在四类会让工具“看起来正常、实际出错”的缺陷，本次一并修复。**密文格式未变**，历史 `.enc` 文件可直接解密。
+
+The previous version had several defects that failed silently. All fixed here; the ciphertext format is unchanged, so existing `.enc` files still decrypt.
+
+**保存流程 / Saving** — 使用 `showSaveFilePicker` 时，文件加密与解密**必然失败**
+
+- `pipeTo(writable)` 默认已经关闭目标流，之后再调用 `writable.close()` 会抛 `Cannot close a CLOSED writable stream`。此时文件其实已完整写入磁盘，UI 却报“加密失败”。改为 `preventClose: true` + 显式关闭一次。
+- 失败分支补 `writable.abort()`，避免密码错误或磁盘写满时留下半截 `.enc` 或半截明文。
+- 保存名与源文件同名时直接拒绝——否则读写指向同一文件，`createWritable()` 截断源文件，源文件与密文一起报废。
+
+**大文件 / Large files** — 2MB 以上的文件解密必定失败
+
+- `DecryptStream` 原先假定 `Blob.stream()` 的 chunk 大小固定，采用“整块追加后再解析”。实测同一文件会依次吐出 64KB / 384KB / 448KB / 640KB / 1.4MB 的块，1.4MB 的块叠加已缓冲的 1MB 残块后突破 2MB 硬上限，被自身的 OOM 保护误杀。
+- 改为按缓冲区剩余空间分批灌入、立即解析，峰值内存仍是那道硬上限，但不再依赖 chunk 尺寸假设。
+- 加密结束时校验实际块数与头部声明是否一致，防止源文件在加密过程中被改动而产出坏密文。
+
+**密钥文件 / Key file** — 密钥文件可能被静默跳过
+
+- 原实现用异步 `FileReader` 读取密钥文件，而派生密钥时同步读 `keyFileBytes`。选完密钥文件后立刻点加密，实际用的是“不含密钥文件”的密钥，界面却显示“已加载”——直到解密时才报密码/密钥错误，而那时密文已落盘。
+- 改为可等待的 `job + token`，四个加解密入口统一 `await`；清除密钥文件时作废仍在进行的读取，防止旧值被回填。
+
+**安全与交互 / Security & UX**
+
+- 拖拽区用 `innerHTML` 拼接文件名，可被 `<img src=x onerror=...>` 注入执行，改为纯 DOM + `textContent`。
+- 点击拖拽区会二次触发 `input.click()`（表现为选完文件后对话框又弹一次）。
+- `showSaveFilePicker` 移到 PBKDF2 之前——它依赖用户手势，约 5 秒失效，迭代次数调高就会抛 `SecurityError`；同时对 `AbortError`（用户取消）与 `SecurityError`（嵌在 iframe 中）分别处理。
+- 二进制密文走“文本解密”会输出一屏乱码、存成 `decrypted.txt`，还显示成功；改为识别 `isText` 标志后拦截并指向「文件解密」。
+- 指纹比较前规范化大小写与空白（原来粘贴大写或带空格的指纹会误报“数据已损坏”），非法格式单独提示。
+- 迭代次数被钳制后回写输入框并告警（原来显示 5000、实际用 10000）。
+- 测速 `elapsed` 为 0 时除零，`NaN` 会被写进迭代输入框。
+- 头部读取上限 8KB → 256KB（文件名上限 64KB，头部最长约 131KB，长文件名会被误判为“密文损坏”）；解密输出的文件名做路径分隔符与控制字符过滤。
+- 文本加密改用 `ReadableStream` 直接喂数据，避免 `writable.close()` 在无 reader 时死锁。
+
+### 已知限制 / Known limitations
+
+- 解密进度条读数比实际略低约 0.006%——每块有 64 字节认证开销未计入总长度，不影响正确性。
+- 「清空」按钮会连同明文输入框一起清空。
+- 大文本（>2MB）建议走「文件加密」页，文本页面向交互场景，结果以 Base64 呈现。
 
 ## 安全说明 / Security Notes
 
